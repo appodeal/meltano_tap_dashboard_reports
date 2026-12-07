@@ -8,16 +8,17 @@ logger = logging.getLogger(__name__)
 
 # Transient statuses worth retrying: rate limiting and gateway/upstream failures.
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+MAX_ATTEMPTS = 3
+BACKOFF_BASE_SECONDS = 5
+# Bound only the connection phase; report queries can legitimately run long,
+# so the read phase stays unbounded as before.
+REQUEST_TIMEOUT = (10, None)
 
 
 class Client:
     def __init__(self, config):
         token = config.get("auth_token")
         self._url = config.get("api_url")
-        self._max_attempts = int(config.get("max_attempts", 6))
-        self._backoff_base = float(config.get("backoff_base_seconds", 5))
-        self._backoff_max = float(config.get("backoff_max_seconds", 120))
-        self._timeout = float(config.get("request_timeout_seconds", 600))
 
         self._headers = {
             "Authorization": f"Bearer {token}",
@@ -25,30 +26,32 @@ class Client:
             "Accept": "text/plain",
         }
 
-    def _sleep_before_retry(self, attempt, reason):
-        # Exponential backoff with jitter: ~5s, 10s, 20s, 40s, 80s (capped).
-        delay = min(self._backoff_base * 2 ** (attempt - 1), self._backoff_max)
+    @staticmethod
+    def _sleep_before_retry(attempt, reason):
+        # Exponential backoff with jitter: ~5s, then ~10s.
+        delay = BACKOFF_BASE_SECONDS * 2 ** (attempt - 1)
         delay += random.uniform(0, delay * 0.25)
         logger.warning(
             "Request attempt %d/%d failed (%s), retrying in %.1fs",
             attempt,
-            self._max_attempts,
+            MAX_ATTEMPTS,
             reason,
             delay,
         )
         time.sleep(delay)
 
     def send(self, query):
-        for attempt in range(1, self._max_attempts + 1):
-            is_last = attempt == self._max_attempts
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            is_last = attempt == MAX_ATTEMPTS
             try:
                 response = requests.post(
                     self._url,
                     headers=self._headers,
                     data=query,
-                    timeout=self._timeout,
+                    timeout=REQUEST_TIMEOUT,
                 )
-            except (requests.ConnectionError, requests.Timeout) as e:
+            except requests.ConnectionError as e:
+                # Includes ConnectTimeout; the request never reached the API.
                 if is_last:
                     raise
                 self._sleep_before_retry(attempt, f"{type(e).__name__}: {e}")
@@ -63,7 +66,7 @@ class Client:
 
             raise Exception(
                 f"Error fetching data (HTTP {response.status_code}, "
-                f"attempt {attempt}/{self._max_attempts}): {response.text}"
+                f"attempt {attempt}/{MAX_ATTEMPTS}): {response.text}"
             )
 
         data = response.json()
